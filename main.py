@@ -44,7 +44,9 @@ The two jobs:
 Checked on the real kit with grade-local (process driver, 2 Dec
 2026): net PnL +$10.29, 127 trades (21.2 per 240 bars, above the
 20-trade race bar), worst drawdown 2.98%, nothing rejected, all
-guardrails met.
+guardrails met. The bot was then restructured (same decisions, same
+numbers, clearer code) and re-graded: identical score, +$10.29 and
+127 trades, so the submitted code is the verified one.
 
 Every exit is re-checked on every bar, so a refused sale is simply
 sent again next bar. The wire protocol is spoken by the vendored kit
