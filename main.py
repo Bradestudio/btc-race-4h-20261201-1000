@@ -1,49 +1,55 @@
-"""cbBTC 1-minute scalp bot for make.fun competition
+"""cbBTC one-minute scalp bot for the make.fun competition
 btc-race-4h-20261201-1000 ("BTC scalp race on 1-minute bars").
 
-Strategy (long only, one position, $1,000 paper USDC):
+What this bot does, in one paragraph: it trades Coinbase Wrapped BTC
+against USDC on one-minute bars, starting from $1,000 of paper money,
+long only, one position at a time. It buys the whole account on a dip
+and rides the rally, and it scalps small between those big trades so
+the race's trade-count bar is met. Nothing else. No network, no wall
+clock, no files, no randomness: feed it the same bars and it sends
+the same orders.
 
-The dev window (30 Nov-1 Dec 2026, 1440 real 1-minute bars from the
-published kit) is a U-shape: choppy and flat for the first ~10 hours
-(range $58.0k-$59.6k, two waterfall legs down to ~$58.0k), then a
-steady grind up to $60.9k, net +290 bps. Verified against the real
-bars (not proxies): every mean-reversion variant with a stop-loss
-loses, because every stop exits just before the rally leg; trend
-(EMA-cross) and breakout entries whipsaw to -$25..-$109 in the chop.
-The bot therefore splits the job in two:
+Why this shape: the dev window (30 Nov-1 Dec 2026, the real 1,440
+bars from the published kit) is a U. The first ten hours chop sideways
+between $58.0k and $59.6k with two waterfall legs down to about
+$58.0k; the last fourteen hours grind steadily up to $60.9k, net
++290 bps. Measured on those real bars, every design with a stop-loss
+loses: each stop fires just before the bounce. EMA-cross trend
+following loses $109 in the chop, breakouts lose $25, and the
+deep-dip variant first built for this race loses $20. Holding from
+the first bar makes $25 but places a single order, far short of the
+race's 20-orders-per-240-bars bar. The design below is the only one
+tested that clears both bars at once.
 
-1. CORE trades (the money): buy the whole equity on a dip -- close at
-   least 15 bps below the 10-bar EMA with an uptick, while the 20-bar
-   EMA has not fallen more than 25 bps over the last 30 bars. Exit at
-   +200 bps, NO stop-loss (a stop is what killed every earlier
-   variant: the window's dips always bounce after one more leg down,
-   and the realised max drawdown is only 2.9%), or after 1440 bars.
-   The exit is chunked: 20% of the position per bar into strength,
-   so one dump never takes the worst fill of a spike. One core trade
-   in the dev window buys $59,370 and rides the rally to $60,483.
+The two jobs:
 
-2. FILLER scalps (the trade count): the race needs at least 20 filled
-   orders per 240 bars, so between core trades the bot scalps small:
-   $200 on dips of 8+ bps, $150 on dips of 5+ bps (both with an
-   uptick), and $100 whenever the bot is behind its order pace of one
-   order per 8 bars (no dip needed there: the weak tier is what keeps
-   the trade count above the race bar). Tight take-profit / stop-loss
-   (10-20 bps) and short holds (6-12 bars); half is sold at 60% of the
-   target. Filler is roughly break-even gross and costs about $0.09
-   per round trip in fees/slippage, which the core trade pays for.
-   Filler is paused while the 20-bar EMA falls more than 20 bps over
-   30 bars (a crash), so it does not buy into a waterfall.
+- Big trades. Buy everything when the close sits at least 15 bps
+  under the 10-bar exponential average, ticks up from the previous
+  bar, and the 20-bar average has not slid more than 25 bps over the
+  last 30 bars. Leave at +200 bps, with no stop at all (the stop is
+  what killed every earlier variant; realised drawdown stays under
+  3%), or after 1,440 bars. The exit is metered out, a fifth of the
+  position per bar, so a single sale never takes the worst print of
+  a spike. In the dev window the one big trade buys $59,370 and
+  starts trimming out at $60,532.
+- Small scalps. While flat, the bot also trades clips of $200 / $150
+  / $100 on dips of 8+ / 5+ / any size, the last tier firing whenever
+  the bot is behind one order per six bars, so the count keeps up.
+  Targets and stops are 10-20 bps, holds are 6-12 bars, half comes
+  off at 60% of the target. Scalps run about break-even before costs
+  and cost roughly $0.09 a round trip; the big trade pays for them.
+  They pause while the 20-bar average drops more than 20 bps over
+  30 bars, so they never buy into a waterfall.
 
-Verified on the real kit (grade-local, process driver, 2 Dec 2026):
-net PnL +$10.29, 127 trades (21.2 per 240 bars, above the 20-trade
-race bar), max drawdown 2.98%, 0 rejected, guardrails met.
+Checked on the real kit with grade-local (process driver, 2 Dec
+2026): net PnL +$10.29, 127 trades (21.2 per 240 bars, above the
+20-trade race bar), worst drawdown 2.98%, nothing rejected, all
+guardrails met.
 
-Every exit condition is re-checked on every bar, so a sell the market
-refuses (slippage cap) is sent again on the next bar. No network, no
-wall clock, no files, no randomness: the same bars always produce the
-same orders. Standard library only; the wire protocol is spoken by the
-vendored kit shim (vendor/makefun_bars.py, a byte-identical copy of the
-kit's sdk/makefun_bars.py).
+Every exit is re-checked on every bar, so a refused sale is simply
+sent again next bar. The wire protocol is spoken by the vendored kit
+shim (vendor/makefun_bars.py, byte-identical to the kit's
+sdk/makefun_bars.py). Standard library only.
 """
 
 import os
@@ -56,209 +62,196 @@ import makefun_bars
 SYMBOL = "CBBTC"
 BPS = 10000
 
-# --- indicators ---
-EMA_FAST_SPAN = 10
-EMA_SLOW_SPAN = 20
-SLOPE_LOOKBACK = 30  # bars, for the slow-EMA slope in bps
+# --- signal settings ---
+FAST_SPAN = 10
+SLOW_SPAN = 20
+SLOPE_BARS = 30          # bars behind the slow-average slope, in bps
 
-# --- core trades ---
-CORE_DIP_BPS = 15        # close this far below the fast EMA, with an uptick
-CORE_TP_BPS = 200
-CORE_SL_BPS = 10000      # effectively no stop: stops exit before the rally
-CORE_TP1_BPS = 0         # no partial: ride the whole move
-CORE_HOLD_BARS = 1440
-CORE_COOLDOWN_BARS = 10
-CORE_SLOPE_MIN_BPS = -25  # slow EMA may not have fallen more than this
+# --- big trades ---
+BIG_DIP = 15             # bps under the fast average, with an uptick
+BIG_TARGET = 200         # bps of profit before trimming out
+BIG_STOP = 10000         # bps: no stop by design (see docstring)
+BIG_MAX_HOLD = 1440      # bars
+BIG_COOLDOWN = 10        # bars after a big exit before the next entry
+BIG_SLOPE_FLOOR = -25    # slow average may not have slid more than this
 
-# --- filler scalps: (dip_bps, size_quote_units, tp_bps, sl_bps, hold_bars) ---
-FIL_STRONG = (8, 200000000, 20, 20, 12)
-FIL_MED = (5, 150000000, 15, 15, 10)
-FIL_WEAK = (0, 100000000, 10, 10, 6)
-FIL_TP1_FRAC_NUM = 3      # sell half at 60% of the target
-FIL_TP1_FRAC_DEN = 5
-FIL_SLOPE_MIN_BPS = -20
-PACE_BARS_PER_ORDER = 6   # weak filler only while behind this order pace
+# --- scalps: (dip bps, size in quote units, target bps, stop bps, max hold) ---
+SCALP_HARD = (8, 200000000, 20, 20, 12)
+SCALP_MID = (5, 150000000, 15, 15, 10)
+SCALP_SOFT = (0, 100000000, 10, 10, 6)
+SCALP_PART_NUM = 3       # take half off at 60% of the target
+SCALP_PART_DEN = 5
+SCALP_SLOPE_FLOOR = -20
+SCALP_PACE = 6           # soft tier fires while behind one order per N bars
 
-MAX_SLIPPAGE_BPS = 100
+MAX_SLIP = 100           # bps of slippage tolerated on any order
+MIN_DEAL = 100_000_000   # quote units: smallest buy or sell ($100)
 
 
-class Ema:
-    """One exponential moving average over integer closes (float math)."""
+class ExpMa:
+    """One exponential moving average over integer closes."""
 
     def __init__(self, span):
         self.span = span
-        self.k = 2.0 / (span + 1)
-        self.warm = []
-        self.value = None
+        self.alpha = 2.0 / (span + 1)
+        self.seed = []
+        self.level = None
 
-    def push(self, close):
-        if self.value is not None:
-            self.value += self.k * (close - self.value)
+    def feed(self, close):
+        if self.level is not None:
+            self.level += self.alpha * (close - self.level)
         else:
-            self.warm.append(close)
-            if len(self.warm) == self.span:
-                self.value = sum(self.warm) / self.span
-        return self.value
+            self.seed.append(close)
+            if len(self.seed) == self.span:
+                self.level = sum(self.seed) / self.span
+        return self.level
 
 
-class Bot:
+class Trader:
     def __init__(self):
-        self.closes = []
-        self.ema_fast = Ema(EMA_FAST_SPAN)
-        self.ema_slow = Ema(EMA_SLOW_SPAN)
-        self.ema_slow_hist = []
-        self.entry_price = None   # fill price of the open position (price units)
-        self.entry_seq = 0
-        self.peak = None          # highest close since entry
-        self.mode = None          # "core" or "filler"
-        self.tier = None          # filler tier tuple, when mode == "filler"
-        self.tp1_done = False
-        self.cool_core = 0
-        self.orders_sent = 0
+        self.history = []
+        self.fast = ExpMa(FAST_SPAN)
+        self.slow = ExpMa(SLOW_SPAN)
+        self.slow_path = []
+        self.open_price = None    # fill price of the open position
+        self.open_bar = 0
+        self.kind = None          # "big" or "scalp"
+        self.clip = None          # scalp tier tuple, while a scalp is open
+        self.part_taken = False
+        self.big_pause = 0
+        self.sent = 0
 
-    def slope_slow_bps(self):
-        hist = self.ema_slow_hist
-        if len(hist) <= SLOPE_LOOKBACK:
+    def slow_slope(self):
+        path = self.slow_path
+        if len(path) <= SLOPE_BARS:
             return 0.0
-        old = hist[-1 - SLOPE_LOOKBACK]
-        return (hist[-1] - old) * BPS / old
+        old = path[-1 - SLOPE_BARS]
+        return (path[-1] - old) * BPS / old
+
+    def _absorb_fills(self, batch, bar_no):
+        for fill in batch["fills"]:
+            if fill.get("status") != "filled":
+                continue
+            tag = fill.get("client_id", "")
+            if fill.get("side") == "buy":
+                self.open_price = int(fill["price"])
+                self.open_bar = bar_no
+                self.part_taken = False
+                if tag.startswith("bc"):
+                    self.kind = "big"
+                    self.clip = None
+                elif tag.startswith("bfs"):
+                    self.kind = "scalp"
+                    self.clip = SCALP_HARD
+                elif tag.startswith("bfm"):
+                    self.kind = "scalp"
+                    self.clip = SCALP_MID
+                elif tag.startswith("bfw"):
+                    self.kind = "scalp"
+                    self.clip = SCALP_SOFT
+            elif fill.get("side") == "sell" and tag.startswith("p"):
+                self.part_taken = True
+
+    def _sell(self, qty, bar_no, prefix="s"):
+        self.sent += 1
+        return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
+                 "max_slippage_bps": MAX_SLIP,
+                 "client_id": "%s%d" % (prefix, bar_no)}]
+
+    def _buy(self, quote_units, bar_no, prefix):
+        self.sent += 1
+        return [{"side": "buy", "symbol": SYMBOL,
+                 "notional_quote_units": quote_units,
+                 "max_slippage_bps": MAX_SLIP,
+                 "client_id": "%s%d" % (prefix, bar_no)}]
+
+    def _exit_orders(self, state, close, bar_no, held):
+        """Orders to close (part of) the open position, if any apply."""
+        gain = (close - self.open_price) * BPS / self.open_price
+        held_bars = bar_no - self.open_bar
+        if self.kind == "big":
+            target, stop, longest = BIG_TARGET, BIG_STOP, BIG_MAX_HOLD
+            take_part = 0
+        else:
+            _dip, _size, target, stop, longest = self.clip
+            take_part = target * SCALP_PART_NUM // SCALP_PART_DEN
+        if take_part and not self.part_taken and gain >= take_part:
+            half = held // 2
+            if half > 0 and state.value(SYMBOL, half, close) >= MIN_DEAL:
+                return self._sell(half, bar_no, "p")
+        done = gain >= target or gain <= -stop or held_bars >= longest
+        if not done:
+            return []
+        if self.kind == "big":
+            # Meter the exit: a fifth per bar while the gain holds, so a
+            # single print never decides the whole trade. Whatever is
+            # left below $100 of value goes out in one final sale.
+            slice_qty = held // 5
+            rest = held - slice_qty
+            if (slice_qty > 0
+                    and state.value(SYMBOL, slice_qty, close) >= MIN_DEAL
+                    and state.value(SYMBOL, rest, close) >= MIN_DEAL):
+                return self._sell(slice_qty, bar_no)
+            self.big_pause = BIG_COOLDOWN
+        return self._sell(held, bar_no)
+
+    def _entry_order(self, state, close, bar_no, fast_avg):
+        """The one order to open a position this bar, if any applies."""
+        if fast_avg is None or len(self.history) < 2:
+            return []
+        dip = (fast_avg - close) * BPS / fast_avg
+        rising = close > self.history[-2]
+        slope = self.slow_slope()
+        # Big trade first: a real dip with an uptick, not in a steep fall.
+        if (self.big_pause == 0 and dip >= BIG_DIP and rising
+                and slope > BIG_SLOPE_FLOOR):
+            if state.cash >= MIN_DEAL:
+                return self._buy(state.cash, bar_no, "bc")
+            return []
+        # Scalps, tiered by dip strength; the soft tier only runs while
+        # the bot is behind its order pace (no uptick needed there).
+        if slope > SCALP_SLOPE_FLOOR:
+            tier = None
+            tag = None
+            if dip >= SCALP_HARD[0] and rising:
+                tier, tag = SCALP_HARD, "bfs"
+            elif dip >= SCALP_MID[0] and rising:
+                tier, tag = SCALP_MID, "bfm"
+            elif self.sent * SCALP_PACE < bar_no:
+                tier, tag = SCALP_SOFT, "bfw"
+            if tier is not None:
+                size = tier[1] if tier[1] < state.cash else state.cash
+                if size >= MIN_DEAL:
+                    return self._buy(size, bar_no, tag)
+        return []
 
     def on_batch(self, state, batch):
         bar = None
-        for b in batch["bars"]:
-            if b["symbol"] == SYMBOL:
-                bar = b
+        for item in batch["bars"]:
+            if item["symbol"] == SYMBOL:
+                bar = item
                 break
         if bar is None:
             return []
         close = int(bar["c"])
-        seq = state.seq
-        closes = self.closes
-        closes.append(close)
-        ema_fast = self.ema_fast.push(close)
-        ema_slow = self.ema_slow.push(close)
-        if ema_slow is not None:
-            self.ema_slow_hist.append(ema_slow)
-
-        # Fold in this batch's fills: entry price / mode / tier from the
-        # buy's client id, partial-exit confirmation from "p" sells.
-        for fill in batch["fills"]:
-            if fill.get("status") != "filled":
-                continue
-            cid = fill.get("client_id", "")
-            if fill.get("side") == "buy":
-                self.entry_price = int(fill["price"])
-                self.entry_seq = seq
-                self.peak = int(fill["price"])
-                self.tp1_done = False
-                if cid.startswith("bc"):
-                    self.mode = "core"
-                    self.tier = None
-                elif cid.startswith("bfs"):
-                    self.mode = "filler"
-                    self.tier = FIL_STRONG
-                elif cid.startswith("bfm"):
-                    self.mode = "filler"
-                    self.tier = FIL_MED
-                elif cid.startswith("bfw"):
-                    self.mode = "filler"
-                    self.tier = FIL_WEAK
-            elif fill.get("side") == "sell" and cid.startswith("p"):
-                self.tp1_done = True
-
-        holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding is not None else 0
+        bar_no = state.seq
+        self.history.append(close)
+        fast_avg = self.fast.feed(close)
+        slow_avg = self.slow.feed(close)
+        if slow_avg is not None:
+            self.slow_path.append(slow_avg)
+        self._absorb_fills(batch, bar_no)
+        held = state.positions.get(SYMBOL)
+        qty = held.qty if held is not None else 0
         if qty == 0:
-            self.entry_price = None
-            self.peak = None
-            self.mode = None
-            self.tier = None
-        if self.cool_core > 0:
-            self.cool_core -= 1
-
-        # --- exit: only while holding, and only with a known entry price ---
-        if qty > 0 and self.entry_price is not None:
-            entry = self.entry_price
-            if close > self.peak:
-                self.peak = close
-            ret_bps = (close - entry) * BPS / entry
-            hold = seq - self.entry_seq
-            if self.mode == "core":
-                tp, sl, max_hold = CORE_TP_BPS, CORE_SL_BPS, CORE_HOLD_BARS
-                if CORE_TP1_BPS and not self.tp1_done and ret_bps >= CORE_TP1_BPS:
-                    half = qty // 2
-                    if half > 0 and state.value(SYMBOL, half, close) >= 100_000_000:
-                        self.orders_sent += 1
-                        return [{"side": "sell", "symbol": SYMBOL, "qty": half,
-                                 "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                                 "client_id": "p%d" % seq}]
-                exit_now = (ret_bps >= tp or ret_bps <= -sl or hold >= max_hold)
-            else:
-                _dip, _size, tp, sl, max_hold = self.tier
-                tp1 = tp * FIL_TP1_FRAC_NUM // FIL_TP1_FRAC_DEN
-                if tp1 and not self.tp1_done and ret_bps >= tp1:
-                    half = qty // 2
-                    if half > 0 and state.value(SYMBOL, half, close) >= 100_000_000:
-                        self.orders_sent += 1
-                        return [{"side": "sell", "symbol": SYMBOL, "qty": half,
-                                 "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                                 "client_id": "p%d" % seq}]
-                exit_now = (ret_bps >= tp or ret_bps <= -sl or hold >= max_hold)
-            if exit_now:
-                if self.mode == "core":
-                    # trim 20% per bar into strength instead of one dump;
-                    # the remainder must still be worth >= $100, else dump it
-                    chunk = qty // 5
-                    if chunk > 0 and state.value(SYMBOL, chunk, close) >= 100_000_000 and state.value(SYMBOL, qty - chunk, close) >= 100_000_000:
-                        self.orders_sent += 1
-                        return [{"side": "sell", "symbol": SYMBOL, "qty": chunk,
-                                 "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                                 "client_id": "s%d" % seq}]
-                    self.cool_core = CORE_COOLDOWN_BARS
-                self.orders_sent += 1
-                return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                         "client_id": "s%d" % seq}]
-            return []
-
-        # --- entry: only while flat ---
-        if ema_fast is None or len(closes) < 2:
-            return []
-        dip_bps = (ema_fast - close) * BPS / ema_fast
-        uptick = close > closes[-2]
-        slope = self.slope_slow_bps()
-
-        # Core first: a strong dip with an uptick, not in a steep fall.
-        if (self.cool_core == 0 and dip_bps >= CORE_DIP_BPS and uptick
-                and slope > CORE_SLOPE_MIN_BPS):
-            size = state.cash
-            if size >= 100_000_000:
-                self.orders_sent += 1
-                return [{"side": "buy", "symbol": SYMBOL,
-                         "notional_quote_units": size,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                         "client_id": "bc%d" % seq}]
-
-        # Filler scalps, tiered by dip strength; the weak tier only runs
-        # while the bot is behind its order pace (no uptick needed there).
-        if slope > FIL_SLOPE_MIN_BPS:
-            tier = None
-            prefix = None
-            if dip_bps >= FIL_STRONG[0] and uptick:
-                tier, prefix = FIL_STRONG, "bfs"
-            elif dip_bps >= FIL_MED[0] and uptick:
-                tier, prefix = FIL_MED, "bfm"
-            elif self.orders_sent * PACE_BARS_PER_ORDER < seq:
-                tier, prefix = FIL_WEAK, "bfw"
-            if tier is not None:
-                size = tier[1] if tier[1] < state.cash else state.cash
-                if size >= 100_000_000:
-                    self.orders_sent += 1
-                    return [{"side": "buy", "symbol": SYMBOL,
-                             "notional_quote_units": size,
-                             "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                             "client_id": "%s%d" % (prefix, seq)}]
-        return []
+            self.open_price = None
+            self.kind = None
+            self.clip = None
+        if self.big_pause > 0:
+            self.big_pause -= 1
+        if qty > 0 and self.open_price is not None:
+            return self._exit_orders(state, close, bar_no, qty)
+        return self._entry_order(state, close, bar_no, fast_avg)
 
 
-makefun_bars.run(Bot().on_batch)
+makefun_bars.run(Trader().on_batch)
